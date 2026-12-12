@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maquette 3D Ankatso</title>
+<meta name="claude:search" content="Maquette 3D interactive d'un bâtiment R+1 d'après le plan Ankatso. On visite à pied le rez-de-chaussée, la terrasse et l'étage, ou on tourne autour. Murs clairs, garde-corps bleus, toiture voûtée. Visite virtuelle, walkthrough.">
+<style>
+:root{--bg:rgba(255,255,255,.92);--ink:#1d2733;--acc:#1f4fd1}
+html,body{margin:0;height:100%;overflow:hidden;background:#bfd8ee;font:14px system-ui,sans-serif;color:var(--ink)}
+canvas{display:block;touch-action:none}
+.p{position:fixed;background:var(--bg);border-radius:10px;padding:8px;box-shadow:0 2px 10px #0002}
+#bar{top:10px;left:10px;right:10px;display:flex;flex-wrap:wrap;gap:6px}
+button{font:inherit;border:1px solid #c7ced8;background:#fff;color:var(--ink);border-radius:7px;padding:7px 11px;cursor:pointer}
+button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+#info{bottom:10px;left:10px;max-width:min(430px,calc(100% - 190px));line-height:1.45}
+#pad{bottom:10px;right:10px;display:grid;grid-template-columns:repeat(3,44px);gap:4px}
+#pad button{height:44px;padding:0;user-select:none;-webkit-user-select:none;touch-action:none}
+</style>
+</head>
+<body>
+<div class="p" id="bar">
+  <button data-go="ext">Vue extérieure</button>
+  <button data-go="rdc">Visiter le RDC</button>
+  <button data-go="terr">Terrasse</button>
+  <button data-go="r1">Visiter le R+1</button>
+  <button id="roof" class="on">Toiture</button>
+  <button id="left" class="on">Mur gauche</button>
+  <button id="doors" class="on">Portes ouvertes</button>
+</div>
+<div class="p" id="info"></div>
+<div class="p" id="pad">
+  <span></span><button data-k="f" aria-label="Avancer">▲</button><span></span>
+  <button data-k="l" aria-label="Gauche">◀</button><button data-k="b" aria-label="Reculer">▼</button><button data-k="r" aria-label="Droite">▶</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+const T=THREE, scene=new T.Scene();
+scene.background=new T.Color(0xbfd8ee);
+const renderer=new T.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true; renderer.shadowMap.type=T.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+const camera=new T.PerspectiveCamera(70,1,.05,200);
+scene.add(new T.HemisphereLight(0xffffff,0x8d8172,2.1),new T.AmbientLight(0xffffff,.6));
+const sun=new T.DirectionalLight(0xfff2dd,1.5);
+sun.position.set(14,18,20); sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-16,right:16,top:16,bottom:-16,far:70});
+sun.shadow.mapSize.set(2048,2048); sun.shadow.bias=-.0004; sun.shadow.normalBias=.03;
+sun.target.position.set(6,2,5); scene.add(sun,sun.target);
+
+function tex(draw,w,h,rx,ry){const c=document.createElement('canvas');c.width=w;c.height=h;draw(c.getContext('2d'));
+  const t=new T.CanvasTexture(c);t.wrapS=t.wrapT=T.RepeatWrapping;t.repeat.set(rx,ry);t.colorSpace=T.SRGBColorSpace;return t}
+const M=(color,o={})=>new T.MeshStandardMaterial({color,roughness:.85,...o});
+const wall=M(0xefe6d6), conc=M(0x9a9c9f), blue=M(0x1f4fd1,{roughness:.4,metalness:.3}),
+  wood=M(0x8a5a35), frame=M(0x4d5359), glass=M(0x9fc4dd,{transparent:true,opacity:.28,roughness:.1,depthWrite:false}),
+  roofM=M(0x8f9aa3,{metalness:.45,roughness:.5,side:T.DoubleSide}), stairM=M(0xb4aea4);
+const tiles=(rx,ry)=>M(0xffffff,{map:tex(g=>{g.fillStyle='#cdbfa8';g.fillRect(0,0,64,64);g.strokeStyle='#a8997f';g.lineWidth=2;g.strokeRect(0,0,64,64)},64,64,rx,ry)});
+const brick=M(0xffffff,{side:T.DoubleSide,map:tex(g=>{g.fillStyle='#d8cdbb';g.fillRect(0,0,64,32);g.fillStyle='#b9694a';
+  g.fillRect(1,1,30,14);g.fillRect(33,1,30,14);g.fillRect(-15,17,30,14);g.fillRect(17,17,30,14);g.fillRect(49,17,30,14)},64,32,2,5)});
+
+const house=new T.Group(), roof=new T.Group(), leftW=new T.Group(); scene.add(house,roof,leftW);
+const solids=[]; // collisions : [x0,x1,y0,y1,z0,z1]
+function box(x0,x1,y0,y1,z0,z1,m,{solid=true,parent=house}={}){
+  const o=new T.Mesh(new T.BoxGeometry(x1-x0,y1-y0,z1-z0),m);
+  o.position.set((x0+x1)/2,(y0+y1)/2,(z0+z1)/2); o.castShadow=m!==glass; o.receiveShadow=true; parent.add(o);
+  if(solid) solids.push([x0,x1,y0,y1,z0,z1]); return o}
+const deco={solid:false};
+
+// Terrain et sols (cotes en mètres ; x : gauche→droite, z : arrière→façade principale)
+box(-30,42,-.6,-.101,-30,42,M(0x8fa36b),deco);
+box(0,11.36,-.1,0,0,10.36,tiles(19,17),deco);
+box(0,11.36,3.6,3.74,-.2,8.5,conc,deco);               // plancher R+1
+box(0,11.06,3.74,3.75,.47,8.11,tiles(18,13),deco);
+// Poutres sous plancher (plan de coffrage)
+for(const x of [.13,5.58]) box(x,x+.2,3.48,3.6,0,8.31,conc,deco);
+box(0,11.06,3.48,3.6,4.05,4.25,conc,deco);
+box(0,11.36,3.48,3.6,-.2,0,conc,deco);
+// Poteaux
+for(const x of [.23,5.68,11.16]) for(const z of [-.1,8.405]) box(x-.1,x+.1,-.1,3.6,z-.1,z+.1,conc);
+for(const x of [.23,5.68,10.95]) box(x-.1,x+.1,0,3.6,4.05,4.25,conc);
+for(const x of [.23,2.98,5.68,8.43,11.16]) box(x-.1,x+.1,0,2.53,10.16,10.36,conc);
+
+// Piliers 47×47 et murs, deux niveaux
+const levels=[{y:0,top:3.6},{y:3.75,top:6.75}];
+const doors=[];
+for(const {y,top} of levels){
+  for(const x of [0,5.45,10.89]) box(x,x+.47,y,top,0,.47,wall);
+  box(10.89,11.36,y,top,7.84,8.31,wall);
+  box(11.06,11.26,y,top,.47,7.84,wall);
+  // façade arrière : 6 fenêtres
+  for(const [a,b] of [[.47,5.45],[5.92,10.89]]){
+    box(a,b,y,y+1,.17,.47,wall);
+    box(a,b,y+1,y+1.1,.12,.47,conc); box(a,b,y+2.1,y+2.2,.12,.47,conc);
+    box(a,b,y+2.2,top,.17,.47,wall);
+    const w=(b-a-.4)/3;
+    for(let i=0;i<3;i++){
+      const x=a+i*(w+.2);
+      if(i<2) box(x+w,x+w+.2,y+1.1,y+2.1,.17,.47,wall);
+      box(x,x+w,y+1.1,y+2.1,.37,.39,glass);
+      for(const h of [1.1,1.72,2.05]) box(x,x+w,y+h,y+h+.05,.35,.42,frame,deco);
+      for(const u of [0,w-.05]) box(x+u,x+u+.05,y+1.1,y+2.1,.35,.42,frame,deco);
+      box(x+w/2-.03,x+w/2+.03,y+1.1,y+1.75,.35,.42,frame,deco);
+    }
+  }
+  // façade principale : 2 portes
+  for(const [a,b] of [[0,4.58],[5.49,5.90],[6.80,10.89]]) box(a,b,y,top,8.11,8.31,wall);
+  for(const [a,w] of [[4.58,.91],[5.90,.90]]){
+    box(a,a+w,y+2.1,top,8.11,8.31,wall);
+    const pivot=new T.Group(); pivot.position.set(a+.02,y,8.13); house.add(pivot);
+    box(0,w-.04,.01,2.09,-.02,.02,wood,{solid:false,parent:pivot});
+    box(w-.16,w-.11,1,1.06,-.06,.06,frame,{solid:false,parent:pivot});
+    doors.push({pivot,solid:[a,a+w,y,y+2.1,8.11,8.17]});
+  }
+}
+// Mur gauche : non dessiné sur le plan (hypothèse)
+box(-.15,0,-.1,6.75,0,8.31,wall,{parent:leftW});
+
+// Terrasse (+2,62) et rives
+box(0,12.76,2.55,2.62,8.5,10.36,tiles(21,3),deco);
+box(0,12.76,2.53,2.73,10.28,10.36,conc,deco);
+box(0,.1,2.53,2.73,8.5,10.28,conc,deco);
+
+// Escalier extérieur droit : 14 contremarches
+const flat=[]; // surfaces praticables : [x0,x1,z0,z1,y]
+const rise=2.72/14;
+for(let i=0;i<13;i++){const z=4.6+i*.3,h=-.1+(i+1)*rise;
+  box(11.26,12.76,-.1,h,z,z+.3,stairM); flat.push([11.26,12.76,z,z+.3,h])}
+box(11.36,12.76,-.1,2.62,8.5,10.36,stairM);
+flat.push([11.26,12.76,8.5,10.36,2.62]);
+// Volée haute et palier devant les portes (+3,75)
+const r2=1.13/6;
+box(4.38,7,2.62,3.75,8.5,9.51,stairM); flat.push([4.38,7,8.2,9.51,3.75]);
+for(let i=0;i<5;i++){const x=7+i*.644,h=3.75-(i+1)*r2;
+  box(x,x+.644,2.62,h,8.5,9.51,stairM); flat.push([x,x+.644,8.5,9.51,h])}
+flat.push([-30,42,-30,42,-.1],[0,11.36,0,10.36,0],[0,11.06,.47,8.31,3.75],[0,11.36,8.31,10.36,2.62]);
+
+// Garde-corps bleus
+function tube(a,b,r=.018){const A=new T.Vector3(...a),B=new T.Vector3(...b),d=B.clone().sub(A);
+  const o=new T.Mesh(new T.CylinderGeometry(r,r,d.length(),8),blue);o.position.copy(A).addScaledVector(d,.5);
+  o.quaternion.setFromUnitVectors(new T.Vector3(0,1,0),d.normalize());o.castShadow=true;house.add(o)}
+function rail(a,b,posts){ // a,b : pieds [x,y,z]
+  for(const h of [.2,.4,.6,.8,1]) tube([a[0],a[1]+h,a[2]],[b[0],b[1]+h,b[2]],h===1?.03:.014);
+  for(let i=0;i<=posts;i++){const p=a.map((v,k)=>v+(b[k]-v)*i/posts);tube(p,[p[0],p[1]+1,p[2]])}}
+rail([.15,2.73,10.31],[12.7,2.73,10.31],5);
+rail([.15,2.73,8.55],[.15,2.73,10.31],1);
+rail([12.7,2.73,8.5],[12.7,2.73,10.31],1);
+rail([12.7,.09,4.75],[12.7,2.73,8.5],3);
+rail([4.4,3.75,9.45],[7,3.75,9.45],1);
+rail([7,3.75,9.45],[10.2,2.81,9.45],2);
+solids.push([0,12.76,2.62,3.73,10.26,10.36],[.1,.2,2.62,3.73,8.5,10.36],[12.66,12.76,-.1,3.73,4.6,10.36],
+  [4.38,10.22,2.62,4.75,9.43,9.49]);
+
+// Poutres hautes, chéneaux, voûtes et pignons
+box(0,11.36,6.49,6.745,.005,.465,conc,deco);
+box(0,11.36,6.49,6.745,8.115,8.305,conc,deco);
+for(const x of [0,5.45,10.89]){
+  box(x,x+.47,6.75,7.18,-.3,8.6,conc,{solid:false,parent:roof});
+  for(const u of [0,.37]) box(x+u,x+u+.1,7.18,7.29,-.3,8.6,conc,{solid:false,parent:roof});
+}
+for(const [a,b] of [[.47,5.45],[5.92,10.89]]){
+  const half=(b-a)/2,R=(half*half+.55*.55)/1.1,cx=a+half,cy=7.84-R,th=Math.asin(half/R);
+  const N=100,pos=[],idx=[];
+  for(let j=0;j<=1;j++) for(let i=0;i<=N;i++){const t=-th+2*th*i/N;pos.push(cx+R*Math.sin(t),cy+R*Math.cos(t),j?8.6:-.3)}
+  for(let i=0;i<N;i++){const p=i,q=i+N+1;idx.push(p,p+1,q,p+1,q+1,q)}
+  const g=new T.BufferGeometry();g.setAttribute('position',new T.Float32BufferAttribute(pos,3));g.setIndex(idx);g.computeVertexNormals();
+  const v=new T.Mesh(g,roofM);v.castShadow=true;roof.add(v);
+  for(let z=-.2;z<8.6;z+=.27){const rib=new T.Mesh(new T.TorusGeometry(R,.018,5,60,2*th),roofM);
+    rib.position.set(cx,cy,z);rib.rotation.z=Math.PI/2-th;roof.add(rib)}
+  const s=new T.Shape();s.moveTo(a,6.75);s.lineTo(b,6.75);s.lineTo(b,7.29);
+  s.absarc(cx,cy,R,Math.PI/2-th,Math.PI/2+th,false);s.lineTo(a,6.75);
+  for(const z of [.3,8.2]){const m=new T.Mesh(new T.ShapeGeometry(s,40),brick);m.position.z=z;roof.add(m)}
+}
+
+// ---- Navigation ----
+let mode='ext',yaw=0,pitch=0,az=.55,el=.32,dist=21,open=true;
+const me={x:5,y:0,z:6},keys={},target=new T.Vector3(6,3,4.5);
+const $=s=>document.querySelector(s);
+const spots={rdc:[5.1,0,7.3,.12,0],terr:[1.6,2.62,9.7,-1.45,0],r1:[5.0,3.75,7.2,.1,.08]};
+function go(m){
+  mode=m==='ext'?'ext':'walk';
+  if(spots[m]){[me.x,me.y,me.z,yaw,pitch]=spots[m]}
+  for(const b of document.querySelectorAll('[data-go]')) b.classList.toggle('on',b.dataset.go===m);
+  $('#pad').style.display=mode==='walk'?'grid':'none';
+  $('#info').innerHTML=mode==='walk'
+    ?'<b>Visite à pied</b> : glisser pour regarder ; ZQSD, WASD ou flèches pour marcher.<br>Pour monter : escalier à droite du bâtiment, terrasse, puis petite volée vers les portes.'
+    :'<b>Vue extérieure</b> : glisser pour tourner, molette ou pincer pour zoomer.';
+}
+for(const b of document.querySelectorAll('[data-go]')) b.onclick=()=>{go(b.dataset.go);b.blur()};
+$('#roof').onclick=e=>{roof.visible=!roof.visible;e.target.classList.toggle('on',roof.visible)};
+$('#left').onclick=e=>{leftW.visible=!leftW.visible;e.target.classList.toggle('on',leftW.visible)};
+function setDoors(o){open=o;doors.forEach(d=>d.pivot.rotation.y=o?1.62:0);$('#doors').classList.toggle('on',o);
+  $('#doors').textContent=o?'Portes ouvertes':'Portes fermées'}
+$('#doors').onclick=()=>setDoors(!open);
+
+const map={KeyW:'f',ArrowUp:'f',KeyS:'b',ArrowDown:'b',KeyA:'l',ArrowLeft:'l',KeyD:'r',ArrowRight:'r'};
+// e.code désigne la position physique : ZQSD (AZERTY) = WASD
+addEventListener('keydown',e=>{if(map[e.code]){keys[map[e.code]]=1;e.preventDefault()}});
+addEventListener('keyup',e=>{if(map[e.code])keys[map[e.code]]=0});
+addEventListener('blur',()=>{for(const k in keys)keys[k]=0});
+for(const b of document.querySelectorAll('[data-k]')){
+  b.onpointerdown=e=>{keys[b.dataset.k]=1;b.setPointerCapture(e.pointerId)};
+  b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>keys[b.dataset.k]=0}
+const cv=renderer.domElement,pts=new Map();
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY])};
+cv.onpointerup=cv.onpointercancel=e=>pts.delete(e.pointerId);
+const zoom=f=>dist=Math.min(45,Math.max(10,dist*f));
+cv.onpointermove=e=>{const p=pts.get(e.pointerId);if(!p)return;const dx=e.clientX-p[0],dy=e.clientY-p[1];
+  if(pts.size===2&&mode==='ext'){const o=[...pts].find(([id])=>id!==e.pointerId)[1];
+    zoom(Math.hypot(p[0]-o[0],p[1]-o[1])/(Math.hypot(e.clientX-o[0],e.clientY-o[1])||1))}
+  else if(mode==='ext'){az-=dx*.006;el=Math.min(1.45,Math.max(.03,el+dy*.005))}
+  else{yaw+=dx*.005;pitch=Math.min(1.3,Math.max(-1.3,pitch+dy*.004))}
+  pts.set(e.pointerId,[e.clientX,e.clientY])};
+cv.addEventListener('wheel',e=>{e.preventDefault();if(mode==='ext')zoom(1+Math.sign(e.deltaY)*.08)},{passive:false});
+
+function ground(x,z,y){let h=-Infinity;for(const [a,b,c,d,s] of flat) if(x>=a&&x<=b&&z>=c&&z<=d&&s<=y+.3&&s>h)h=s;return h}
+function blocked(x,z,y){const r=.2;
+  const hit=([a,b,c,d,e,f])=>d>y+.3&&c<y+1.7&&x>a-r&&x<b+r&&z>e-r&&z<f+r;
+  return solids.some(hit)||(!open&&doors.some(d=>hit(d.solid)))}
+function tryMove(x,z){
+  if(x<-8||x>20||z<-8||z>18)return false;
+  const h=ground(x,z,me.y);
+  if(h<me.y-.3||blocked(x,z,h))return false; // pas de chute ni de traversée
+  me.x=x;me.z=z;me.y=h;return true}
+function walk(dt){
+  const f=(keys.f|0)-(keys.b|0),s=(keys.r|0)-(keys.l|0);if(!f&&!s)return;
+  const n=Math.hypot(f,s),v=2.4*dt/n;
+  // yaw=0 regarde vers -z (de la façade vers l'arrière)
+  const dx=(-Math.sin(yaw)*f+Math.cos(yaw)*s)*v,dz=(-Math.cos(yaw)*f-Math.sin(yaw)*s)*v;
+  if(!tryMove(me.x+dx,me.z+dz)){tryMove(me.x+dx,me.z);tryMove(me.x,me.z+dz)}}
+function resize(){renderer.setSize(innerWidth,innerHeight);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+let last=performance.now(),eye=1.6;
+function render(){
+  if(mode==='walk'){camera.fov=72;eye+=(me.y+1.6-eye)*(Math.abs(me.y+1.6-eye)>1?1:.3);
+    camera.position.set(me.x,eye,me.z);camera.rotation.set(pitch,yaw,0,'YXZ')}
+  else{camera.fov=45;const k=dist*Math.max(1,1.1/camera.aspect);
+    camera.position.set(target.x+k*Math.sin(az)*Math.cos(el),target.y+k*Math.sin(el),target.z+k*Math.cos(az)*Math.cos(el));camera.lookAt(target)}
+  camera.updateProjectionMatrix();renderer.render(scene,camera)}
+setDoors(true);go('ext');
+renderer.setAnimationLoop(now=>{const dt=Math.min(.05,(now-last)/1000);last=now;if(mode==='walk')walk(dt);render()});
+</script>
+</body>
+</html>
